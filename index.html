@@ -2785,25 +2785,240 @@ function submitWithFoto(form, fotoFieldName, payload, serverFn, afterFn, asUser)
 }
 
 // ================== ABSENSI SISWA (rekap) ==================
+const BULAN_NAMA = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
+const KODE_PRESENSI = {
+  H: { warna: '#1D3A6E', bg: '', pdf: null },
+  I: { warna: '#B7791F', bg: '#FDF1D8', pdf: [253, 241, 216] },
+  S: { warna: '#5753B8', bg: '#E8E7F8', pdf: [232, 231, 248] },
+  A: { warna: '#C2453C', bg: '#FADEDB', pdf: [250, 222, 219] }
+};
+function awalBulanStr() { const t = todayStr(); return t.slice(0, 8) + '01'; }
+
 function renderAbsensiSiswa() {
   buildListPage({
     title: 'Rekap presensi siswa',
-    subtitle: 'Rekapitulasi hadir, izin, sakit, dan alpa setiap siswa dari jurnal pembelajaran.',
+    subtitle: 'Presensi harian per kelas. Satu hari dihitung hadir bila minimal 50% presensi siswa pada hari itu hadir.',
     wrapId: 'rekapAbsensiWrap',
-    filters: [dateInput('fDari'), dateInput('fSampai'),
-      selectFilter('fKelas', 'Semua kelas', MASTER.rombel), btnFilter(loadRekapAbsensiSiswa)]
+    filters: [dateInput('fDari', awalBulanStr()), dateInput('fSampai', todayStr()),
+      selectFilter('fKelas', 'Pilih kelas', MASTER.rombel), btnFilter(loadRekapAbsensiSiswa)],
+    extraButtons: [el('button', { class: 'btn btn-outline', onclick: function (e) { mulaiUnduhRekapPresensi(e.currentTarget); } }, [txt('Download PDF')])]
   });
+  if (MASTER.rombel && MASTER.rombel.length) $('#fKelas').value = MASTER.rombel[0];
   loadRekapAbsensiSiswa();
 }
+/** Ambil data harian satu kelas lalu susun model: bulan -> tanggal, per siswa status harian + jumlah + persen. */
+function ambilRekapHarian(kelas, dari, sampai) {
+  const filter = { tanggal_dari: dari, tanggal_sampai: sampai, kelas: kelas };
+  return Promise.all([call('getRekapAbsensiSiswaHarian', filter), Promise.resolve(siswaByKelas(kelas))]).then(function (res) {
+    const data = res[0] || { tanggal: [], rows: [] };
+    const cellMap = {};
+    (data.rows || []).forEach(function (r) { (cellMap[r[0]] = cellMap[r[0]] || {})[r[1]] = r[2]; });
+    const months = [];
+    (data.tanggal || []).forEach(function (t) {
+      const p = t.split('-'), key = p[0] + '-' + p[1];
+      let m = months[months.length - 1];
+      if (!m || m.key !== key) { m = { key: key, label: BULAN_NAMA[Number(p[1]) - 1] + ' ' + p[0], dates: [] }; months.push(m); }
+      m.dates.push({ tgl: t, hari: Number(p[2]) });
+    });
+    const students = siswaTerurut(res[1]).map(function (s) {
+      const nama = s['nama siswa'], cells = cellMap[nama] || {};
+      const c = { H: 0, I: 0, S: 0, A: 0 };
+      (data.tanggal || []).forEach(function (t) { if (cells[t]) c[cells[t]]++; });
+      const total = c.H + c.I + c.S + c.A;
+      const pct = function (n) { return total ? (Math.round(n / total * 1000) / 10) + '%' : '-'; };
+      return { nama: nama, cells: cells, c: c, total: total, pH: pct(c.H), pI: pct(c.I), pS: pct(c.S), pA: pct(c.A) };
+    });
+    return { kelas: kelas, dari: dari, sampai: sampai, months: months, tanggal: data.tanggal || [], students: students };
+  });
+}
 function loadRekapAbsensiSiswa() {
-  const kelas = $('#fKelas').value;
-  const filter = { tanggal_dari: $('#fDari').value, tanggal_sampai: $('#fSampai').value, kelas: kelas };
-  const siswaPromise = kelas ? Promise.resolve(siswaByKelas(kelas)) : Promise.resolve(MASTER.siswa);
-  Promise.all([call('getRekapAbsensiSiswa', filter), siswaPromise]).then(function (res) {
-    const rows = res[0];
-    const siswaList = siswaTerurut(res[1]);
-    renderRekapPerSiswa('rekapAbsensiWrap', siswaList, rows, 'Kelas', function (s) { return s.kelas; });
+  const kelas = $('#fKelas').value, wrap = $('#rekapAbsensiWrap');
+  if (!kelas) { wrap.innerHTML = ''; wrap.appendChild(emptyState('Pilih kelas terlebih dahulu.')); return; }
+  wrap.innerHTML = '<p class="muted">Memuat...</p>';
+  ambilRekapHarian(kelas, $('#fDari').value, $('#fSampai').value).then(function (m) {
+    wrap.innerHTML = '';
+    if (!m.students.length) { wrap.appendChild(emptyState('Belum ada data siswa pada kelas ini.')); return; }
+    if (!m.tanggal.length) { wrap.appendChild(emptyState('Belum ada presensi pada kelas dan rentang tanggal ini.')); return; }
+
+    // ringkasan seluruh kelas (jumlah hari-siswa)
+    const tot = { H: 0, I: 0, S: 0, A: 0 };
+    m.students.forEach(function (s) { ['H', 'I', 'S', 'A'].forEach(function (k) { tot[k] += s.c[k]; }); });
+    const all = tot.H + tot.I + tot.S + tot.A;
+    const summary = el('div', { class: 'grid-cards' });
+    [['Hadir', 'H'], ['Izin', 'I'], ['Sakit', 'S'], ['Alpa', 'A']].forEach(function (p) {
+      const kd = KODE_PRESENSI[p[1]];
+      summary.appendChild(el('div', { class: 'stat-card' }, [
+        el('div', { class: 'stat-chip', style: 'background:' + kd.warna + '1A;color:' + kd.warna + ';font-weight:800;font-size:15.5px;' },
+          [txt(all ? Math.round(tot[p[1]] / all * 100) + '%' : '0%')]),
+        el('div', {}, [el('div', { class: 'num' }, [txt(tot[p[1]])]), el('div', { class: 'label' }, [txt(p[0])])])
+      ]));
+    });
+    wrap.appendChild(summary);
+
+    // tabel: baris 1 = bulan, baris 2 = tanggal
+    const stickyNo = 'position:sticky;left:0;z-index:1;background:var(--surface);min-width:40px;text-align:center;';
+    const stickyNama = 'position:sticky;left:40px;z-index:1;background:var(--surface);min-width:190px;box-shadow:1px 0 0 var(--line);';
+    const r1 = [el('th', { rowspan: '2', style: stickyNo + 'z-index:2;' }, [txt('No')]), el('th', { rowspan: '2', style: stickyNama + 'z-index:2;' }, [txt('Nama Siswa')])];
+    m.months.forEach(function (mo) { r1.push(el('th', { colspan: String(mo.dates.length), style: 'text-align:center' }, [txt(mo.label)])); });
+    ['Hadir', 'Izin', 'Sakit', 'Alpa'].forEach(function (h) { r1.push(el('th', { rowspan: '2', style: 'text-align:center' }, [txt(h)])); });
+    ['% Hadir', '% Izin', '% Sakit', '% Alpa'].forEach(function (h) { r1.push(el('th', { rowspan: '2', style: 'text-align:center' }, [txt(h)])); });
+    const r2 = [];
+    m.months.forEach(function (mo) { mo.dates.forEach(function (d) { r2.push(el('th', { style: 'text-align:center;min-width:30px;padding:8px 4px', title: tanggalPanjang(d.tgl) }, [txt(d.hari)])); }); });
+
+    const body = m.students.map(function (s, i) {
+      const tds = [el('td', { style: stickyNo }, [txt(i + 1)]), el('td', { style: stickyNama }, [txt(s.nama)])];
+      m.tanggal.forEach(function (t) {
+        const k = s.cells[t], kd = k ? KODE_PRESENSI[k] : null;
+        tds.push(el('td', { style: 'text-align:center;padding:8px 4px;font-weight:700;' + (kd ? 'color:' + kd.warna + ';' + (kd.bg ? 'background:' + kd.bg + ';' : '') : '') }, [k ? document.createTextNode(k) : document.createTextNode('')]));
+      });
+      ['H', 'I', 'S', 'A'].forEach(function (k) { tds.push(el('td', { style: 'text-align:center' }, [txt(s.c[k])])); });
+      tds.push(el('td', { style: 'text-align:center' }, [txt(s.pH)]), el('td', { style: 'text-align:center' }, [txt(s.pI)]),
+        el('td', { style: 'text-align:center' }, [txt(s.pS)]),
+        el('td', { style: 'text-align:center;font-weight:700;color:' + (s.c.A ? '#C2453C' : 'inherit') }, [txt(s.pA)]));
+      return el('tr', {}, tds);
+    });
+    wrap.appendChild(el('div', { class: 'table-wrap', style: 'margin-top:16px;' }, [
+      el('table', {}, [el('thead', {}, [el('tr', {}, r1), el('tr', {}, r2)]), el('tbody', {}, body)])
+    ]));
+    wrap.appendChild(el('p', { class: 'muted', style: 'margin-top:10px;font-size:13px;' }, [
+      txt('H = Hadir, I = Izin, S = Sakit, A = Alpa. Hari dihitung hadir bila minimal 50% presensi siswa pada hari itu hadir. Kolom kosong = siswa tidak ada catatan presensi pada tanggal itu.')
+    ]));
   }).catch(errToast);
+}
+
+// ---- PDF rekap presensi (F4 landscape, per kelas) ----
+const WALI_KEY = 'jd_wali_';
+function mulaiUnduhRekapPresensi(btn) {
+  const kelas = $('#fKelas').value;
+  if (!kelas) { showToast('Pilih kelas terlebih dahulu', true); return; }
+  let simpan = {};
+  try { simpan = JSON.parse(localStorage.getItem(WALI_KEY + kelas) || '{}'); } catch (e) { simpan = {}; }
+  const inNama = el('input', { type: 'text', placeholder: 'Nama wali kelas (boleh dikosongkan)' }); inNama.value = simpan.nama || '';
+  const inNip = el('input', { type: 'text', placeholder: 'NIP (boleh dikosongkan)' }); inNip.value = simpan.nip || '';
+  const lanjut = function () {
+    try { localStorage.setItem(WALI_KEY + kelas, JSON.stringify({ nama: inNama.value.trim(), nip: inNip.value.trim() })); } catch (e) { /* abaikan */ }
+    closeModal();
+    unduhRekapPresensiPdf(btn, kelas, inNama.value.trim(), inNip.value.trim());
+  };
+  const body = el('div', {}, [
+    el('div', { class: 'form-group' }, [el('label', {}, [txt('Wali kelas ' + kelas)]), inNama]),
+    el('div', { class: 'form-group' }, [el('label', {}, [txt('NIP wali kelas')]), inNip]),
+    el('p', { class: 'muted', style: 'font-size:13px;' }, [txt('Dicetak pada kolom tanda tangan wali kelas. Kosongkan bila ingin ditulis tangan. Isian diingat untuk kelas ini.')])
+  ]);
+  openModal('Download PDF - ' + kelas, body, [
+    el('button', { type: 'button', class: 'btn btn-outline', onclick: closeModal }, [txt('Batal')]),
+    el('button', { type: 'button', class: 'btn btn-primary', onclick: lanjut }, [txt('Download')])
+  ], true);
+}
+function unduhRekapPresensiPdf(btn, kelas, namaWali, nipWali) {
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Menyiapkan PDF...';
+  const siap = (window.jspdf && window.jspdf.jsPDF && window.jspdf.jsPDF.API.autoTable) ? Promise.resolve() : ensurePdf();
+  Promise.all([siap, ambilRekapHarian(kelas, $('#fDari').value, $('#fSampai').value), loadImageDataUrl(imgUrl(SETTINGS.kop_url))])
+    .then(function (res) {
+      const m = res[1];
+      if (!m.tanggal.length) { showToast('Tidak ada presensi pada kelas dan tanggal ini untuk dicetak.', true); return; }
+      buildRekapPresensiPdf(m, res[2], namaWali, nipWali);
+    }).catch(errToast).then(function () { btn.disabled = false; btn.textContent = label; });
+}
+function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
+  const jsPDF = window.jspdf.jsPDF;
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: [215, 330] }); // F4
+  const pageW = 330, pageH = 215, M = 10, cx = pageW / 2;
+  let y = M;
+
+  if (kop) {
+    const w = pageW - 2 * M, h = Math.min(w * kop.h / kop.w, 30), iw = Math.min(w, kop.w / kop.h * h);
+    doc.addImage(kop.data, 'JPEG', cx - iw / 2, y, iw, h);
+    y += h + 2;
+  } else {
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(14);
+    doc.text(String(SETTINGS.nama_sekolah || ''), cx, y + 5, { align: 'center' });
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5);
+    doc.text(String(SETTINGS.alamat_sekolah || ''), cx, y + 10, { align: 'center' });
+    doc.setLineWidth(0.6); doc.line(M, y + 12.5, pageW - M, y + 12.5);
+    y += 17;
+  }
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(12.5);
+  doc.text('REKAP PRESENSI SISWA', cx, y + 4, { align: 'center' });
+  y += 8;
+  const info = ['Kelas: ' + m.kelas];
+  if (m.dari || m.sampai) info.push('Periode: ' + (m.dari ? tanggalPanjang(m.dari) : '...') + ' s.d. ' + (m.sampai ? tanggalPanjang(m.sampai) : '...'));
+  if (SETTINGS.tahun_ajaran) info.push('Tahun ajaran ' + SETTINGS.tahun_ajaran + (SETTINGS.semester ? ' - ' + SETTINGS.semester : ''));
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5);
+  doc.text(info.join('   |   '), cx, y + 2, { align: 'center' });
+  y += 6;
+
+  // lebar kolom tanggal menyesuaikan jumlah tanggal
+  const nTgl = m.tanggal.length, wNo = 8, wNama = 52, wJml = 9, wPct = 12;
+  const tetap = wNo + wNama + 4 * wJml + wPct;
+  const wTgl = Math.min(7, (pageW - 2 * M - tetap) / nTgl);
+  if (wTgl < 3.6) { showToast('Rentang tanggal terlalu panjang untuk satu halaman. Persempit filter tanggal (maksimal sekitar 2 bulan).', true); return; }
+  const fs = wTgl < 5 ? 6 : 7.5;
+
+  const head1 = [{ content: 'No', rowSpan: 2 }, { content: 'Nama Siswa', rowSpan: 2 }];
+  m.months.forEach(function (mo) { head1.push({ content: mo.label, colSpan: mo.dates.length }); });
+  head1.push({ content: 'Jumlah', colSpan: 4 }, { content: '% Hadir', rowSpan: 2 });
+  const head2 = [];
+  m.months.forEach(function (mo) { mo.dates.forEach(function (d) { head2.push(String(d.hari)); }); });
+  head2.push('H', 'I', 'S', 'A');
+
+  const body = m.students.map(function (s, i) {
+    const row = [String(i + 1), s.nama];
+    m.tanggal.forEach(function (t) { row.push(s.cells[t] || ''); });
+    row.push(String(s.c.H), String(s.c.I), String(s.c.S), String(s.c.A), s.pH);
+    return row;
+  });
+  const colStyles = { 0: { cellWidth: wNo, halign: 'center' }, 1: { cellWidth: wNama, halign: 'left' } };
+  for (let k = 0; k < nTgl; k++) colStyles[2 + k] = { cellWidth: wTgl, halign: 'center' };
+  for (let k = 0; k < 4; k++) colStyles[2 + nTgl + k] = { cellWidth: wJml, halign: 'center' };
+  colStyles[2 + nTgl + 4] = { cellWidth: wPct, halign: 'center' };
+
+  doc.autoTable({
+    head: [head1, head2], body: body, startY: y,
+    margin: { left: M, right: M, top: M, bottom: 12 },
+    theme: 'grid', showHead: 'everyPage',
+    styles: { font: 'helvetica', fontSize: fs, cellPadding: 1.1, lineColor: [120, 120, 120], lineWidth: 0.1, valign: 'middle', textColor: 20, overflow: 'ellipsize' },
+    headStyles: { fillColor: [29, 58, 110], textColor: 255, halign: 'center', valign: 'middle', fontStyle: 'bold' },
+    columnStyles: colStyles,
+    didParseCell: function (d) {
+      if (d.section === 'body' && d.column.index >= 2 && d.column.index < 2 + nTgl) {
+        const kd = KODE_PRESENSI[d.cell.raw];
+        if (kd && kd.pdf) { d.cell.styles.fillColor = kd.pdf; d.cell.styles.fontStyle = 'bold'; }
+      }
+    }
+  });
+
+  // keterangan + tanda tangan
+  let sy = doc.lastAutoTable.finalY + 5;
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
+  doc.text('Keterangan: H = Hadir, I = Izin, S = Sakit, A = Alpa. Satu hari dihitung hadir bila minimal 50% presensi siswa pada hari itu hadir.', M, sy);
+  sy += 6;
+  if (sy + 42 > pageH - 10) { doc.addPage(); sy = M + 6; }
+  const leftX = M + 60, rightX = pageW - M - 60;
+  const kepsek = SETTINGS.nama_kepala_sekolah || '', nipKepsek = SETTINGS.nip_kepala_sekolah || '';
+  doc.setFontSize(10);
+  doc.text('Mengetahui,', leftX, sy, { align: 'center' });
+  doc.text('Tanggal: ' + tanggalPanjang(todayStr()), rightX, sy, { align: 'center' });
+  doc.text('Kepala Sekolah', leftX, sy + 5, { align: 'center' });
+  doc.text('Wali Kelas ' + m.kelas, rightX, sy + 5, { align: 'center' });
+  const nameY = sy + 27;
+  function nameBlock(x, name, sub) {
+    const lb = name || '(............................................)';
+    doc.setFont('helvetica', name ? 'bold' : 'normal');
+    doc.text(lb, x, nameY, { align: 'center' });
+    if (name) { const w = doc.getTextWidth(lb); doc.setLineWidth(0.3); doc.line(x - w / 2, nameY + 0.8, x + w / 2, nameY + 0.8); }
+    doc.setFont('helvetica', 'normal');
+    if (sub) doc.text(sub, x, nameY + 5, { align: 'center' });
+  }
+  nameBlock(leftX, kepsek, nipKepsek ? 'NIP. ' + nipKepsek : '');
+  nameBlock(rightX, namaWali, nipWali ? 'NIP. ' + nipWali : '');
+
+  const total = doc.getNumberOfPages();
+  doc.setFontSize(8); doc.setTextColor(100);
+  for (let p = 1; p <= total; p++) { doc.setPage(p); doc.text('Halaman ' + p + ' dari ' + total, pageW - M, pageH - 5, { align: 'right' }); }
+  doc.save('Rekap_Presensi_' + String(m.kelas).replace(/\s+/g, '_') + '_' + todayStr() + '.pdf');
+  showToast('PDF berhasil dibuat');
 }
 
 
