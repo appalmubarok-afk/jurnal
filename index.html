@@ -2936,11 +2936,11 @@ function unduhRekapPresensiPdf(btn, kelas, namaWali, nipWali) {
 function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
   const jsPDF = window.jspdf.jsPDF;
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: [215, 330] }); // F4
-  const pageW = 330, pageH = 215, M = 10, cx = pageW / 2;
+  const pageW = 330, pageH = 215, M = 10, MX = 20, cx = pageW / 2; // margin kiri-kanan 2 cm
   let y = M;
 
   if (kop) {
-    const w = pageW - 2 * M, h = Math.min(w * kop.h / kop.w, 30), iw = Math.min(w, kop.w / kop.h * h);
+    const w = pageW - 2 * MX, h = Math.min(w * kop.h / kop.w, 30), iw = Math.min(w, kop.w / kop.h * h);
     doc.addImage(kop.data, 'JPEG', cx - iw / 2, y, iw, h);
     y += h + 2;
   } else {
@@ -2948,7 +2948,7 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
     doc.text(String(SETTINGS.nama_sekolah || ''), cx, y + 5, { align: 'center' });
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5);
     doc.text(String(SETTINGS.alamat_sekolah || ''), cx, y + 10, { align: 'center' });
-    doc.setLineWidth(0.6); doc.line(M, y + 12.5, pageW - M, y + 12.5);
+    doc.setLineWidth(0.6); doc.line(MX, y + 12.5, pageW - MX, y + 12.5);
     y += 17;
   }
   doc.setFont('helvetica', 'bold'); doc.setFontSize(12.5);
@@ -2960,12 +2960,15 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
   doc.text(info.join('   |   '), cx, y + 2, { align: 'center' });
   y += 6;
 
-  // lebar kolom tanggal menyesuaikan jumlah tanggal
-  const nTgl = m.tanggal.length, wNo = 8, wNama = 52, wJml = 9, wPct = 12;
-  const tetap = wNo + wNama + 4 * wJml + wPct;
-  const wTgl = Math.min(7, (pageW - 2 * M - tetap) / nTgl);
-  if (wTgl < 3.6) { showToast('Rentang tanggal terlalu panjang untuk satu halaman. Silakan coba lagi.', true); return; }
+  // lebar kolom menyesuaikan jumlah tanggal agar tabel memenuhi lebar area cetak (margin kiri-kanan 2 cm)
+  const nTgl = m.tanggal.length, wNo = 9, wJml = 10, wPct = 14;
+  const area = pageW - 2 * MX, tetap = wNo + 4 * wJml + wPct;
+  let wNama = 62, wTgl = (area - tetap - wNama) / nTgl;
+  if (wTgl > 9) { wTgl = 9; wNama = Math.min(100, area - tetap - 9 * nTgl); }
+  if (wTgl < 3.6) { showToast('Jumlah tanggal terlalu banyak untuk satu halaman. Silakan coba lagi.', true); return; }
   const fs = wTgl < 5 ? 6 : 7.5;
+  const tableW = wNo + wNama + nTgl * wTgl + 4 * wJml + wPct;
+  const mLeft = MX + Math.max(0, (area - tableW) / 2);
 
   const head1 = [{ content: 'No', rowSpan: 2 }, { content: 'Nama Siswa', rowSpan: 2 }];
   m.months.forEach(function (mo) { head1.push({ content: mo.label, colSpan: mo.dates.length }); });
@@ -2987,7 +2990,7 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
 
   doc.autoTable({
     head: [head1, head2], body: body, startY: y,
-    margin: { left: M, right: M, top: M, bottom: 12 },
+    margin: { left: mLeft, right: mLeft, top: M, bottom: 12 }, tableWidth: tableW,
     theme: 'grid', showHead: 'everyPage',
     styles: { font: 'helvetica', fontSize: fs, cellPadding: 1.1, lineColor: [120, 120, 120], lineWidth: 0.1, valign: 'middle', textColor: 20, overflow: 'ellipsize' },
     headStyles: { fillColor: [29, 58, 110], textColor: 255, halign: 'center', valign: 'middle', fontStyle: 'bold' },
@@ -2996,6 +2999,16 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
       if (d.section === 'body' && d.column.index >= 2 && d.column.index < 2 + nTgl) {
         const kd = KODE_PRESENSI[d.cell.raw];
         if (kd && kd.pdf) { d.cell.styles.fillColor = kd.pdf; d.cell.styles.fontStyle = 'bold'; }
+        if (d.cell.raw === 'H') d.cell.text = ['']; // diganti tanda centang (digambar di didDrawCell)
+      }
+    },
+    didDrawCell: function (d) {
+      if (d.section === 'body' && d.column.index >= 2 && d.column.index < 2 + nTgl && d.cell.raw === 'H') {
+        const x = d.cell.x + d.cell.width / 2, yy = d.cell.y + d.cell.height / 2, u = Math.min(d.cell.width, d.cell.height) * 0.17;
+        doc.setDrawColor(29, 58, 110); doc.setLineWidth(0.35);
+        doc.line(x - 2 * u, yy, x - 0.6 * u, yy + 1.5 * u);
+        doc.line(x - 0.6 * u, yy + 1.5 * u, x + 2.2 * u, yy - 1.8 * u);
+        doc.setDrawColor(120, 120, 120); doc.setLineWidth(0.1);
       }
     }
   });
@@ -3003,10 +3016,10 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
   // keterangan + tanda tangan
   let sy = doc.lastAutoTable.finalY + 5;
   doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
-  doc.text('Keterangan: H = Hadir, I = Izin, S = Sakit, A = Alpa. Satu hari dihitung hadir bila minimal 50% presensi siswa pada hari itu hadir.', M, sy);
+  doc.text('Keterangan: tanda centang = Hadir, I = Izin, S = Sakit, A = Alpa.', mLeft, sy);
   sy += 6;
   if (sy + 42 > pageH - 10) { doc.addPage(); sy = M + 6; }
-  const leftX = M + 60, rightX = pageW - M - 60;
+  const leftX = MX + 60, rightX = pageW - MX - 60;
   const kepsek = SETTINGS.nama_kepala_sekolah || '', nipKepsek = SETTINGS.nip_kepala_sekolah || '';
   doc.setFontSize(10);
   doc.text('Mengetahui,', leftX, sy, { align: 'center' });
@@ -3027,7 +3040,7 @@ function buildRekapPresensiPdf(m, kop, namaWali, nipWali) {
 
   const total = doc.getNumberOfPages();
   doc.setFontSize(8); doc.setTextColor(100);
-  for (let p = 1; p <= total; p++) { doc.setPage(p); doc.text('Halaman ' + p + ' dari ' + total, pageW - M, pageH - 5, { align: 'right' }); }
+  for (let p = 1; p <= total; p++) { doc.setPage(p); doc.text('Halaman ' + p + ' dari ' + total, pageW - MX, pageH - 5, { align: 'right' }); }
   doc.save('Rekap_Presensi_' + String(m.kelas).replace(/\s+/g, '_') + '_' + String(m.dari).slice(0, 7) + '.pdf');
   showToast('PDF berhasil dibuat');
 }
